@@ -1,0 +1,82 @@
+name: Build lucky firmware
+
+# 自建构建流：不动上游任何文件。
+# 每跑一次 = 拉上游最新 main + 现场打补丁 + 补 RELEASE_NOTES 段落 + 推 ci-build + 打 v* 标签
+#            + 显式调用上游 build-release.yml（带 release_tag）编译并发布成 Release。
+#
+# 两个必须记住的坑：
+# 1) 用 GITHUB_TOKEN 推的标签不会触发别的 workflow（GitHub 防递归），所以必须 gh workflow run。
+# 2) 上游 build-release.yml 的 "Prepare release notes" 会跑 scripts/release_notes.py，
+#    它要求 RELEASE_NOTES.md 里有且只有一个 "## <tag>" 段落，没有就直接失败。
+#    所以打标签前先把段落写进去。
+
+on:
+  workflow_dispatch:
+  # 想自动巡检就把下面注释打开（每周一 02:00 北京时间）
+  # schedule:
+  #   - cron: '0 18 * * 0'
+
+permissions:
+  contents: write   # 推 ci-build 分支和 v* 标签
+  actions: write    # gh workflow run 触发 build-release.yml
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream, apply extras, push ci-build and tag
+        run: |
+          set -eu
+          git config user.name  "lucky-build-bot"
+          git config user.email "lucky-build-bot@users.noreply.github.com"
+
+          # 补丁脚本本身在仓库里，reset 之前先挪出去，否则会被上游内容覆盖掉
+          cp apply-lucky-extra.sh "$RUNNER_TEMP/apply-lucky-extra.sh"
+
+          git remote add upstream https://github.com/LeoooChen/PonWRT-TYFZA1.git
+          git fetch upstream main            # 不用 --depth，浅仓库强推会被拒
+          git checkout -B ci-build
+          git reset --hard FETCH_HEAD        # ci-build 完全等于上游最新 main
+
+          sh "$RUNNER_TEMP/apply-lucky-extra.sh" .
+
+          # 标签必须 v 开头，且不能和已有 release 重名，所以带上运行序号
+          VERSION="$(cat VERSION 2>/dev/null || echo 0.0.0)"
+          TAG="v${VERSION}-lucky-r${GITHUB_RUN_NUMBER}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "release tag: $TAG"
+
+          # 补一段发布说明，否则上游 release_notes.py 找不到对应段落会直接失败
+          {
+            echo ""
+            echo "## $TAG"
+            echo ""
+            echo "- 基于上游 $(git rev-parse --short HEAD)"
+            echo "- 追加：lucky、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
+          } >> RELEASE_NOTES.md
+
+          git add -A
+          git commit -m "ci: upstream $(git rev-parse --short HEAD) + lucky/vantage/zerotier/openvpn/mosquitto"
+          git push --force origin ci-build
+
+          git tag -f "$TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Trigger upstream build and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run build-release.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$TAG" \
+            -F release_tag="$TAG"
+          echo "### 标签 \`$TAG\`：编译完成后固件发布到 Releases" >> "$GITHUB_STEP_SUMMARY"
+          echo "Releases: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          sleep 10
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow build-release.yml \
+            --limit 3 --json headBranch,status,url \
+            --template '{{range .}}{{.headBranch}} {{.status}} {{.url}}{{"\n"}}{{end}}' || true
