@@ -83,6 +83,29 @@ zerotier 那边想锁版本，把 `git clone --depth=1 ...` 换成
 - 新流依赖上游三个入口脚本不变：`port/scripts/prepare.sh`、`port/scripts/build.sh`、
   `scripts/package_release.sh`
 
+## 报 403 Resource not accessible by integration 怎么办
+
+意思就是：Actions 用的 `GITHUB_TOKEN` 没有这个仓库的写权限，发布 Release / 推分支被拒。
+
+修法（在报错的那个仓库里点）：
+
+`Settings → Actions → General → Workflow permissions → 选 "Read and write permissions" → Save`
+
+改完直接 Re-run 就行。两个工作流现在第一步都会先查权限，5 秒内失败并提示这句话，
+不会再等编译一小时才报错。
+
+如果那个仓库不让你改这个设置（比如组织策略锁了），退路两个：
+
+1. 换个有写权限的仓库跑（你主仓库 `PonWRT-TYFZA1` 是能写能发 Release 的）
+2. 建个 PAT（classic，勾 `repo` 权限）存成 secret，比如 `RELEASE_TOKEN`，
+   然后把发布那步的 `GH_TOKEN: ${{ github.token }}` 换成 `${{ secrets.RELEASE_TOKEN }}`
+
+## 编译成功但发布失败时，别急着重跑
+
+`发布 Release` 前面那步 `上传 Actions 产物` 是 `if: always()`，所以固件已经存下来了：
+运行页面底部 Artifacts → `firmware-and-build-log`（约 160MB）→ 下载解压，
+里面 `artifacts/release/` 就是 sysupgrade.bin 等 6 个文件，可以手动拖到 Releases 里。
+
 ## 硬件参考
 
 512MB 内存 / 4×Cortex-A55@1.2GHz / UBI ≈251MB，lucky + Vantage + zerotier 这套加进去实测能编能跑。
