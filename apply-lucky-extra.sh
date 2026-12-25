@@ -117,6 +117,9 @@ printf '\n'
 printf '# --- tyfza1-extra BEGIN ---\n'
 printf '# 由 apply-lucky-extra.sh 生成；改包列表请改脚本里的 PKGS / MOD_PKGS 后重跑本脚本。\n'
 printf '# 上面的 feed 都不锁 commit，跟随各自默认分支最新。\n'
+printf '# 编译加速：开 ccache，配合 Actions 缓存，第二次编译能省一大半时间。\n'
+printf '# 只是给编译器套一层缓存，不改任何代码/产物体积，固化结果完全一致。\n'
+printf 'CONFIG_CCACHE=y\n'
 for p in $PKGS; do
 printf 'CONFIG_PACKAGE_%s=y\n' "$p"
 done
