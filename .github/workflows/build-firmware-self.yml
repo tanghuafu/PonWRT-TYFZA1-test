@@ -1,14 +1,13 @@
 name: Build firmware (self-contained)
 
-# 一条龙：拉上游最新代码 → 打我的补丁（lucky 界面 / Vantage / openvpn / zerotier / mosquitto）
+# 一条龙：拉上游最新代码 → 打我的补丁（lucky / Vantage / openvpn / zerotier / mosquitto）
 #        → 验证补丁 → 装依赖 → 编译 → 打包 → 直接发布 Release
-#
-# lucky 核心（lucky 包）太大：只编成 apk（=m）不装进固件，作为 Release 附件单独提供。
-# lucky 的 LuCI 界面（luci-app-lucky）装进固件，它的 +lucky 依赖在 prepare 阶段被去掉。
+# 不再去叫上游的 build-release.yml，也不推标签，跑一次就出可下载的文件。
 #
 # 用法：Actions → Build firmware (self-contained) → Run workflow
 #   mode = check ：只验证补丁（静态检查 + 真实拉 feeds 试安装），约 5 分钟，不编译不发布
 #   mode = full  ：先验证，验证通过才编译并发布 Release，约 80 分钟
+# 产物：https://github.com/tanghuafu/PonWRT-TYFZA1/releases
 
 on:
   workflow_dispatch:
@@ -95,9 +94,9 @@ jobs:
           done
 
           grep -qx 'CONFIG_PACKAGE_lucky=m' port/configs/tyfza1-compat.config \
-            || bad "缺少 CONFIG_PACKAGE_lucky=m（lucky 核心必须只编不装）"
+            || bad "缺少 CONFIG_PACKAGE_lucky=m（核心必须只编不装，否则固件会大 14MB）"
           if grep -qx 'CONFIG_PACKAGE_lucky=y' port/configs/tyfza1-compat.config; then
-            bad "CONFIG_PACKAGE_lucky=y 还在：lucky 核心会被塞进固件，固件会变大"
+            bad "CONFIG_PACKAGE_lucky=y 还在：lucky 核心会进固件，固件会大 14MB"
           fi
 
           grep -q 'tyfza1-extra BEGIN' scripts/prepare_luci_feeds.sh \
@@ -147,19 +146,21 @@ jobs:
           echo "--- package/feeds/lucky ---"; ls package/feeds/lucky || true
           echo "--- package/feeds/vantage ---"; ls package/feeds/vantage || true
 
-          echo "--- 检查 +lucky 依赖能否剥掉 ---"
+          echo "--- 验证 +lucky 依赖能剥掉（核心才不会进固件）---"
           MK=feeds/lucky/luci-app-lucky/Makefile
           if [ ! -f "$MK" ]; then
             echo "::error::找不到 $MK"
             exit 1
           fi
-          echo "原始依赖：$(grep '^LUCI_DEPENDS' "$MK")"
+          echo "原始：$(grep '^LUCI_DEPENDS' "$MK")"
           sed -i -E '/LUCI_DEPENDS/ s/\+lucky[[:space:]]*//' "$MK"
-          echo "剥离后：  $(grep '^LUCI_DEPENDS' "$MK")"
+          echo "剥离：$(grep '^LUCI_DEPENDS' "$MK")"
           if grep -q '^LUCI_DEPENDS:=.*+lucky' "$MK"; then
-            echo "::error::+lucky 依赖没剥掉，lucky 核心会被拉进固件"
+            echo "::error::+lucky 没剥掉，lucky 核心会被拉进固件"
             exit 1
           fi
+          echo "--- lucky 核心包体积参考（arm64 原始 tar.gz）---"
+          gh api repos/gdy666/lucky/releases/latest --jq '.assets[] | select(.name|test("Linux_arm64.tar.gz$")) | "\(.name)  \(.size/1048576|floor) MB"'
 
           if ./scripts/feeds install -f openvpn-openssl zerotier mosquitto-client-ssl; then
             echo "openvpn / zerotier / mosquitto 也能解析"
@@ -172,25 +173,20 @@ jobs:
           echo "luci-app-zerotier 源码位置存在"
 
       - name: 验证结果汇总
+        run: |
+          echo "## 补丁验证通过 ✅" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 上游基线：$(git rev-parse --short HEAD)（$(git log -1 --format=%s)）" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 目标版本号：${TAG}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- lucky：https://github.com/gdy666/luci-app-lucky.git（跟随最新）" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vantage：https://github.com/anothaDev/luci-theme-vantage.git（跟随最新）" >> "$GITHUB_STEP_SUMMARY"
+          echo "- luci-app-zerotier：https://github.com/immortalwrt/luci.git（跟随最新）" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${MODE:-check}" != full ]; then
+            echo "本次只做了验证，没有编译。要出固件请再跑一次，mode 选 **full**。" >> "$GITHUB_STEP_SUMMARY"
+          fi
         env:
           MODE: ${{ inputs.mode }}
-        run: |
-          {
-            echo "## 补丁验证通过 ✅"
-            echo ""
-            echo "- 上游基线：$(git rev-parse --short HEAD)（$(git log -1 --format=%s)）"
-            echo "- 目标版本号：${TAG}"
-            echo "- 装进固件：luci-app-lucky、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
-            echo "- 只编不装：lucky（核心 apk 挂 Release 附件，后期单独装）"
-            echo "- lucky 界面依赖 +lucky 已剥离，不会把核心拉进固件"
-            echo "- lucky：https://github.com/gdy666/luci-app-lucky.git（跟随最新）"
-            echo "- Vantage：https://github.com/anothaDev/luci-theme-vantage.git（跟随最新）"
-            echo "- luci-app-zerotier：https://github.com/immortalwrt/luci.git（跟随最新）"
-            echo ""
-            if [ "${MODE}" != full ]; then
-              echo "本次只做了验证，没有编译。要出固件请再跑一次，mode 选 **full**。"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------- 编译发布
   build:
@@ -279,14 +275,14 @@ jobs:
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           cd sources/openwrt
           grep -q '^CONFIG_PACKAGE_lucky=m' .config || {
-            echo "::error::.config 里没有 CONFIG_PACKAGE_lucky=m，无法单独编译核心"
+            echo "::error::.config 里没有 CONFIG_PACKAGE_lucky=m，无法单独编核；先确认补丁脚本已生效"
             exit 1
           }
           if ! make package/feeds/lucky/lucky/compile -j"$(nproc)" V=s 2>&1 | tail -60; then
-            echo "第一次目标失败，尝试 package/lucky/compile"
+            echo "第一个目标失败，改试 package/lucky/compile"
             make package/lucky/compile -j"$(nproc)" V=s 2>&1 | tail -60
           fi
-          find bin -type f -name 'lucky-*.apk' -o -type f -name 'lucky-*.ipk' | head
+          find bin -type f \( -name 'lucky-*.apk' -o -name 'lucky-*.ipk' \) -printf '%p  %k KB\n'
 
       - name: 校验板型与 LuCI 回归
         run: |
@@ -305,7 +301,6 @@ jobs:
           sh scripts/package_release.sh sources/openwrt artifacts/release
           git archive --format=tar.gz --prefix=PonWRT-TYFZA1/ HEAD \
             > artifacts/release/PonWRT-TYFZA1-source.tar.gz
-          du -h artifacts/release/sysupgrade.bin
 
       - name: 收集 lucky 核心安装包（=m，不进固件）
         run: |
@@ -315,7 +310,7 @@ jobs:
             -exec cp -v {} artifacts/extras/ \; || true
           ls -l artifacts/extras || true
           if [ -z "$(ls -A artifacts/extras 2>/dev/null)" ]; then
-            echo "::warning::没找到 lucky 核心包（可能 feeds 没拉到或包名不同）"
+            echo "::warning::没找到 lucky 核心包（可能 feeds 没拉到，或包名不同）"
           fi
 
       - name: 上传 Actions 产物
@@ -339,8 +334,8 @@ jobs:
             echo "### $TAG"
             echo ""
             echo "- 上游基线：$(git rev-parse --short HEAD)"
-            echo "- 装进固件：luci-app-lucky（界面）、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
-            echo "- lucky 核心不装进固件：同页附件 lucky-*.apk，刷完机自己装"
+            echo "- 装进固件：luci-app-lucky（界面，约 200KB）、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
+            echo "- lucky 核心不进固件（省约 14MB）：同页附件 lucky-*.apk，刷完机自己装"
             echo "- sysupgrade.bin 大小：$(du -h artifacts/release/sysupgrade.bin | cut -f1)"
             echo ""
             echo "直刷：sysupgrade.bin"
@@ -366,8 +361,9 @@ jobs:
           done
           if [ -n "$FILES" ]; then
             gh release upload "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --clobber
-            echo "### lucky 核心已上传（后期手动装）：$FILES" >> "$GITHUB_STEP_SUMMARY"
+            echo "### lucky 安装包已上传（后期手动装）：$FILES" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::warning::没有 lucky 核心包可上传（见上一步日志）"
+            echo "::warning::没有 lucky 安装包可上传（见上一步日志）"
           fi
           echo "### 已发布：$TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
