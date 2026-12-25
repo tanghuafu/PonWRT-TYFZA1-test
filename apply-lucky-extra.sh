@@ -154,6 +154,34 @@ fi
 else
 echo "warning: 找不到 $LUCKY_APP_MK，lucky 核心可能仍会被拉进固件" >&2
 fi
+# 菜单默认 depends.uci: lucky —— 固件里没有 /etc/config/lucky（核心是后期装的）时，
+# LuCI 会把 Lucky 菜单项藏起来，表现就是"包装了、界面没入口"。
+LUCKY_MENU="$TREE/feeds/lucky/luci-app-lucky/root/usr/share/luci/menu.d/luci-app-lucky.json"
+if [ -f "$LUCKY_MENU" ]; then
+if command -v python3 >/dev/null 2>&1; then
+python3 - "$LUCKY_MENU" <<'LUCKY_MENU_FIX'
+import io, json, sys
+p = sys.argv[1]
+with io.open(p, encoding='utf-8') as fh:
+    d = json.load(fh)
+for v in d.values():
+    if isinstance(v, dict) and isinstance(v.get('depends'), dict):
+        v['depends'].pop('uci', None)
+        if not v['depends']:
+            v.pop('depends')
+with io.open(p, 'w', encoding='utf-8') as fh:
+    fh.write(json.dumps(d, indent='\t', ensure_ascii=False) + '\n')
+LUCKY_MENU_FIX
+else
+sed -i -e '/"uci": { "lucky": true }/d' \
+-e 's/\("acl": \[ "luci-app-lucky" \]\),/\1/' "$LUCKY_MENU"
+fi
+if grep -q '"uci"' "$LUCKY_MENU"; then
+echo "warning: 菜单的 uci 门控没去掉，LuCI 里可能看不到 Lucky（核心没装时）" >&2
+fi
+else
+echo "warning: 找不到 $LUCKY_MENU，菜单可能因缺 /etc/config/lucky 而隐藏" >&2
+fi
 LUCKY_DEPS
 printf '# ② 官方 LuCI feed 里没有的应用：取别的仓库最新源码放到 package/\n'
 echo "$EXT_APPS" | while IFS='|' read -r app repo path; do
