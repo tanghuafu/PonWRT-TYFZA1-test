@@ -1,33 +1,44 @@
 name: Build firmware (self-contained)
 
-# 一条龙：拉上游最新代码 → 打我的补丁（lucky / Vantage / openvpn / zerotier / mosquitto）
-#        → 装依赖 → 编译 → 打包 → 直接发布 Release
-# 不再去叫上游的 build-release.yml，也不推标签，跑一次就出可下载的文件。
+# 一条龙：拉上游最新代码 → 打我的补丁（lucky 界面 / Vantage / openvpn / zerotier / mosquitto）
+#        → 验证补丁 → 装依赖 → 编译 → 打包 → 直接发布 Release
+#
+# lucky 核心（lucky 包）太大：只编成 apk（=m）不装进固件，作为 Release 附件单独提供。
+# lucky 的 LuCI 界面（luci-app-lucky）装进固件，它的 +lucky 依赖在 prepare 阶段被去掉。
 #
 # 用法：Actions → Build firmware (self-contained) → Run workflow
-# 产物：https://github.com/tanghuafu/PonWRT-TYFZA1/releases
+#   mode = check ：只验证补丁（静态检查 + 真实拉 feeds 试安装），约 5 分钟，不编译不发布
+#   mode = full  ：先验证，验证通过才编译并发布 Release，约 80 分钟
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'check=只验证补丁（约5分钟）；full=验证+编译+发布（约80分钟）'
+        type: choice
+        options:
+          - check
+          - full
+        default: check
       build_only:
-        description: 只构建，不发布 Release（只上传 Actions 产物）
+        description: 只构建，不发布 Release（仅 mode=full 时生效）
         type: boolean
         default: false
 
 permissions:
   contents: write
 
-concurrency: firmware-self-${{ github.run_number }}
+concurrency: firmware-self-${{ github.run_id }}
 
 jobs:
-  build:
+  # ---------------------------------------------------------------- 验证补丁
+  verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: 查写权限（真写一次标签；失败只警告，不阻断编译）
+      - name: 查写权限（真写一次标签；失败只警告，不阻断）
         run: |
           tag="permcheck-${GITHUB_RUN_ID}"
           ok=no
@@ -39,9 +50,157 @@ jobs:
           if [ "$ok" = yes ]; then
             echo "写权限 OK（建/删标签成功）"
           else
-            echo "::warning::建标签失败，可能没有 Actions 写权限。编译继续；如果最后发布 Release 报 403，去 Settings → Actions → General → Workflow permissions 选 Read and write permissions 并点 Save。"
+            echo "::warning::建标签失败，可能没有 Actions 写权限。编译继续；如果发布 Release 报 403，去 Settings → Actions → General → Workflow permissions 选 Read and write permissions 并点 Save。"
           fi
 
+      - name: 取本仓库（补丁脚本在这里）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 拉上游最新 main 并打补丁
+        run: |
+          set -eu
+          git config user.name  "lucky-build-bot"
+          git config user.email "lucky-build-bot@users.noreply.github.com"
+          cp apply-lucky-extra.sh "$RUNNER_TEMP/apply-lucky-extra.sh"
+          git remote add upstream https://github.com/LeoooChen/PonWRT-TYFZA1.git
+          git fetch upstream main
+          git checkout -B ci-build
+          git reset --hard FETCH_HEAD
+          sh "$RUNNER_TEMP/apply-lucky-extra.sh" .
+          VERSION="$(cat VERSION 2>/dev/null || echo 0.0.0)"
+          TAG="v${VERSION}-lucky-r${GITHUB_RUN_NUMBER}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "release tag: $TAG (upstream $(git rev-parse --short HEAD))"
+
+      - name: 静态检查（补丁是否真的写进去了）
+        run: |
+          set -u
+          fail=0
+          bad() { echo "::error::$1"; fail=1; }
+
+          grep -qx 'src-git lucky https://github.com/gdy666/luci-app-lucky.git' configs/feeds.conf \
+            || bad "configs/feeds.conf 里没有 lucky feed 行"
+          grep -qx 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git' configs/feeds.conf \
+            || bad "configs/feeds.conf 里没有 vantage feed 行"
+          if grep -Eq '^src-git (lucky|vantage) [^ ]+\^[0-9a-fA-F]{6,}' configs/feeds.conf; then
+            bad "feeds 里还有 ^commit 固定版本，应先改成跟随最新"
+          fi
+
+          for c in luci-app-lucky luci-theme-vantage luci-app-vantage \
+                   openvpn-openssl zerotier mosquitto-client-ssl; do
+            grep -qx "CONFIG_PACKAGE_${c}=y" port/configs/tyfza1-compat.config \
+              || bad "tyfza1-compat.config 里缺 CONFIG_PACKAGE_${c}=y"
+          done
+
+          grep -qx 'CONFIG_PACKAGE_lucky=m' port/configs/tyfza1-compat.config \
+            || bad "缺少 CONFIG_PACKAGE_lucky=m（lucky 核心必须只编不装）"
+          if grep -qx 'CONFIG_PACKAGE_lucky=y' port/configs/tyfza1-compat.config; then
+            bad "CONFIG_PACKAGE_lucky=y 还在：lucky 核心会被塞进固件，固件会变大"
+          fi
+
+          grep -q 'tyfza1-extra BEGIN' scripts/prepare_luci_feeds.sh \
+            || bad "prepare_luci_feeds.sh 没被追加"
+          grep -q 'LUCI_DEPENDS' scripts/prepare_luci_feeds.sh \
+            || bad "prepare_luci_feeds.sh 里没有剥离 +lucky 依赖的逻辑"
+          sh -n scripts/prepare_luci_feeds.sh || bad "prepare_luci_feeds.sh 语法错误"
+          sh -n "$RUNNER_TEMP/apply-lucky-extra.sh" || bad "apply-lucky-extra.sh 语法错误"
+
+          b=$(grep -c 'tyfza1-extra BEGIN' scripts/prepare_luci_feeds.sh)
+          e=$(grep -c 'tyfza1-extra END'   scripts/prepare_luci_feeds.sh)
+          [ "$b" = "$e" ] || bad "prepare_luci_feeds.sh 里 BEGIN/END 不配对（$b/$e）"
+
+          if [ "$fail" = 1 ]; then exit 1; fi
+          echo "静态检查全部通过"
+
+      - name: 幂等检查（再跑一遍补丁应当没有任何改动）
+        run: |
+          set -eu
+          before=$(cat configs/feeds.conf port/configs/tyfza1-compat.config \
+                      scripts/prepare_luci_feeds.sh | sha256sum)
+          sh "$RUNNER_TEMP/apply-lucky-extra.sh" . || true
+          after=$(cat configs/feeds.conf port/configs/tyfza1-compat.config \
+                     scripts/prepare_luci_feeds.sh | sha256sum)
+          if [ "$before" != "$after" ]; then
+            echo "::error::补丁不是幂等的：第二次执行又改了文件"
+            git --no-pager diff --stat
+            exit 1
+          fi
+          echo "幂等检查通过（第二次执行无改动）"
+
+      - name: 拉 OpenWrt 源码
+        run: sh port/scripts/prepare.sh sources/openwrt
+
+      - name: 第三方 feed 真实校验（能不能拉到、装得上）
+        run: |
+          set -u
+          cd sources/openwrt
+          for line in \
+            'src-git lucky https://github.com/gdy666/luci-app-lucky.git' \
+            'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git'; do
+            name=$(echo "$line" | cut -d' ' -f2)
+            grep -q "^src-git $name " feeds.conf || echo "$line" >> feeds.conf
+          done
+          ./scripts/feeds update -f lucky vantage
+          ./scripts/feeds install -f lucky luci-app-lucky luci-theme-vantage luci-app-vantage
+          echo "--- package/feeds/lucky ---"; ls package/feeds/lucky || true
+          echo "--- package/feeds/vantage ---"; ls package/feeds/vantage || true
+
+          echo "--- 检查 +lucky 依赖能否剥掉 ---"
+          MK=feeds/lucky/luci-app-lucky/Makefile
+          if [ ! -f "$MK" ]; then
+            echo "::error::找不到 $MK"
+            exit 1
+          fi
+          echo "原始依赖：$(grep '^LUCI_DEPENDS' "$MK")"
+          sed -i -E '/LUCI_DEPENDS/ s/\+lucky[[:space:]]*//' "$MK"
+          echo "剥离后：  $(grep '^LUCI_DEPENDS' "$MK")"
+          if grep -q '^LUCI_DEPENDS:=.*+lucky' "$MK"; then
+            echo "::error::+lucky 依赖没剥掉，lucky 核心会被拉进固件"
+            exit 1
+          fi
+
+          if ./scripts/feeds install -f openvpn-openssl zerotier mosquitto-client-ssl; then
+            echo "openvpn / zerotier / mosquitto 也能解析"
+          else
+            echo "::warning::官方 feed 里的 openvpn / zerotier / mosquitto 未全部解析（可能 feeds 未 update -a），编译时若报错先看这行"
+          fi
+          gh api repos/immortalwrt/luci/contents/applications/luci-app-zerotier/Makefile \
+            --jq '.size' >/dev/null \
+            || { echo "::error::immortalwrt/luci 里找不到 applications/luci-app-zerotier/Makefile"; exit 1; }
+          echo "luci-app-zerotier 源码位置存在"
+
+      - name: 验证结果汇总
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          {
+            echo "## 补丁验证通过 ✅"
+            echo ""
+            echo "- 上游基线：$(git rev-parse --short HEAD)（$(git log -1 --format=%s)）"
+            echo "- 目标版本号：${TAG}"
+            echo "- 装进固件：luci-app-lucky、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
+            echo "- 只编不装：lucky（核心 apk 挂 Release 附件，后期单独装）"
+            echo "- lucky 界面依赖 +lucky 已剥离，不会把核心拉进固件"
+            echo "- lucky：https://github.com/gdy666/luci-app-lucky.git（跟随最新）"
+            echo "- Vantage：https://github.com/anothaDev/luci-theme-vantage.git（跟随最新）"
+            echo "- luci-app-zerotier：https://github.com/immortalwrt/luci.git（跟随最新）"
+            echo ""
+            if [ "${MODE}" != full ]; then
+              echo "本次只做了验证，没有编译。要出固件请再跑一次，mode 选 **full**。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------- 编译发布
+  build:
+    needs: verify
+    if: ${{ inputs.mode == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
       - name: 取本仓库（补丁脚本在这里）
         uses: actions/checkout@v4
         with:
@@ -115,6 +274,20 @@ jobs:
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           sh port/scripts/build.sh sources/openwrt "$(nproc)" 2>&1 | tee artifacts/build.log
 
+      - name: 单独编译 lucky 核心（=m，world 不会编它）
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          cd sources/openwrt
+          grep -q '^CONFIG_PACKAGE_lucky=m' .config || {
+            echo "::error::.config 里没有 CONFIG_PACKAGE_lucky=m，无法单独编译核心"
+            exit 1
+          }
+          if ! make package/feeds/lucky/lucky/compile -j"$(nproc)" V=s 2>&1 | tail -60; then
+            echo "第一次目标失败，尝试 package/lucky/compile"
+            make package/lucky/compile -j"$(nproc)" V=s 2>&1 | tail -60
+          fi
+          find bin -type f -name 'lucky-*.apk' -o -type f -name 'lucky-*.ipk' | head
+
       - name: 校验板型与 LuCI 回归
         run: |
           kernel=$(python3 port/tools/project_paths.py --kernel-directory sources/openwrt)
@@ -132,6 +305,18 @@ jobs:
           sh scripts/package_release.sh sources/openwrt artifacts/release
           git archive --format=tar.gz --prefix=PonWRT-TYFZA1/ HEAD \
             > artifacts/release/PonWRT-TYFZA1-source.tar.gz
+          du -h artifacts/release/sysupgrade.bin
+
+      - name: 收集 lucky 核心安装包（=m，不进固件）
+        run: |
+          mkdir -p artifacts/extras
+          find sources/openwrt/bin -type f \
+            \( -name 'lucky-*.apk' -o -name 'lucky-*.ipk' \) \
+            -exec cp -v {} artifacts/extras/ \; || true
+          ls -l artifacts/extras || true
+          if [ -z "$(ls -A artifacts/extras 2>/dev/null)" ]; then
+            echo "::warning::没找到 lucky 核心包（可能 feeds 没拉到或包名不同）"
+          fi
 
       - name: 上传 Actions 产物
         if: always()
@@ -140,6 +325,7 @@ jobs:
           name: firmware-and-build-log
           path: |
             artifacts/release/
+            artifacts/extras/
             artifacts/build.log
           retention-days: 14
 
@@ -153,9 +339,16 @@ jobs:
             echo "### $TAG"
             echo ""
             echo "- 上游基线：$(git rev-parse --short HEAD)"
-            echo "- 追加软件：lucky、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
+            echo "- 装进固件：luci-app-lucky（界面）、Vantage 主题+应用、openvpn-openssl、zerotier + LuCI、mosquitto-client-ssl"
+            echo "- lucky 核心不装进固件：同页附件 lucky-*.apk，刷完机自己装"
+            echo "- sysupgrade.bin 大小：$(du -h artifacts/release/sysupgrade.bin | cut -f1)"
             echo ""
             echo "直刷：sysupgrade.bin"
+            echo ""
+            echo "装 lucky 核心（界面已在固件里，装完刷新 LuCI 即可）："
+            echo '```'
+            echo "apk add --allow-untrusted /tmp/lucky-*.apk"
+            echo '```'
           } > "$RUNNER_TEMP/notes.md"
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
@@ -167,5 +360,14 @@ jobs:
             artifacts/release/COPYING \
             artifacts/release/PonWRT-TYFZA1-source.tar.gz \
             --repo "$GITHUB_REPOSITORY" --clobber
+          FILES=""
+          for f in artifacts/extras/*.apk artifacts/extras/*.ipk; do
+            [ -f "$f" ] && FILES="$FILES $f"
+          done
+          if [ -n "$FILES" ]; then
+            gh release upload "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --clobber
+            echo "### lucky 核心已上传（后期手动装）：$FILES" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::没有 lucky 核心包可上传（见上一步日志）"
+          fi
           echo "### 已发布：$TAG" >> "$GITHUB_STEP_SUMMARY"
-          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
