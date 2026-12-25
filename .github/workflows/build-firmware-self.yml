@@ -93,13 +93,13 @@ jobs:
               || bad "tyfza1-compat.config 里缺 CONFIG_PACKAGE_${c}=y"
           done
 
-          grep -qx 'CONFIG_PACKAGE_lucky=m' port/configs/tyfza1-compat.config \
-            || bad "缺少 CONFIG_PACKAGE_lucky=m（核心必须只编不装，否则固件会大 14MB）"
-          grep -qx 'CONFIG_CCACHE=y' port/configs/tyfza1-compat.config \
-            || bad "缺少 CONFIG_CCACHE=y（不开 ccache，第二次编译会白等几十分钟）"
-          if grep -qx 'CONFIG_PACKAGE_lucky=y' port/configs/tyfza1-compat.config; then
-            bad "CONFIG_PACKAGE_lucky=y 还在：lucky 核心会进固件，固件会大 14MB"
+          if grep -Eq '^CONFIG_PACKAGE_lucky=' port/configs/tyfza1-compat.config; then
+            bad "compat.config 里出现了 CONFIG_PACKAGE_lucky=：上游 scripts/embed_kmods.sh 会把这个文件里所有 =m 的包 apk fetch 预置进 /usr/share/tyfza1/kmods/，核心又以离线包形式塞回固件（实测 +13.7MB）。lucky 的选择只能写 .config"
           fi
+          grep -q 'CONFIG_PACKAGE_\$pkg=m' scripts/prepare_luci_feeds.sh \
+            || bad "prepare_luci_feeds.sh 里没有把 lucky=m 写进 .config 的逻辑"
+          grep -qx 'CONFIG_CCACHE=y' port/configs/tyfza1-compat.config \
+            || echo "::warning::没有 CONFIG_CCACHE=y：这次不会用 ccache，编译更慢（不影响固件内容）。把仓库里的 apply-lucky-extra.sh 换成 10765 字节那版即可"
 
           grep -q 'tyfza1-extra BEGIN' scripts/prepare_luci_feeds.sh \
             || bad "prepare_luci_feeds.sh 没被追加"
@@ -348,6 +348,22 @@ jobs:
           sh scripts/package_release.sh sources/openwrt artifacts/release
           git archive --format=tar.gz --prefix=PonWRT-TYFZA1/ HEAD \
             > artifacts/release/PonWRT-TYFZA1-source.tar.gz
+
+      - name: 核对固件里没混进 lucky 核心
+        run: |
+          set -u
+          SIZE=$(stat -c%s artifacts/release/sysupgrade.bin)
+          MB=$((SIZE / 1048576))
+          echo "sysupgrade.bin = ${MB} MB（上游基线 30 MB，带 lucky 核心会到 45 MB）"
+          # 上游 embed_kmods.sh 会把 compat.config 里 =m 的包预置到 rootfs 的离线仓库
+          if grep -rqz 'tyfza1/kmods/lucky-' sources/openwrt/build_dir/*/root-*/usr/share/tyfza1/kmods/ 2>/dev/null \
+             || find sources/openwrt/build_dir -path '*usr/share/tyfza1/kmods/lucky-*' -print -quit 2>/dev/null | grep -q .; then
+            echo "::error::固件里又出现了 /usr/share/tyfza1/kmods/lucky-*.apk：compat.config 里一定还有 CONFIG_PACKAGE_lucky=m，删除它"
+            exit 1
+          fi
+          if [ "$MB" -ge 38 ]; then
+            echo "::warning::固件 ${MB}MB 偏大（预期 30-34MB），先确认 lucky 核心没被预置进 /usr/share/tyfza1/kmods/"
+          fi
 
       - name: 收集 lucky 核心安装包（=m，不进固件）
         run: |
