@@ -1,128 +1,204 @@
 #!/bin/sh
-# apply-lucky-extra.sh  (latest 版：不锁版本，全部拉上游最新)
+# apply-lucky-extra.sh  ——  给 PonWRT-TYFZA1 加我自己的软件（全部跟随上游最新）
 #
-# 给 PonWRT-TYFZA1 加上：lucky、Vantage 主题+应用、OpenVPN、ZeroTier（含 LuCI）、
-# Mosquitto 客户端。全部是「只在文件末尾追加」，不改上游任何已有行，
-# 所以上游更新后重新跑一遍即可，已加过的部分会自动跳过（幂等）。
+# 执行顺序：① 检查仓库 → ② 先加 feed 源地址 → ③ 再加包选择
+#          → ④ 加 feeds 安装逻辑 → ⑤ 汇总
 #
-# 与旧版的区别：feeds 不再带 ^<commit> 固定版本，zerotier 不再取固定 sha，
-# 每次构建都拿对方仓库的最新代码。
+# 只在三个文件里加东西，不改上游任何已有行。tyfza1-extra 段落是"整段重写"，
+# 所以想增删源/包，只改下面第 1 节的变量，再跑一遍就生效（重复跑不会叠加）。
 #
 # 用法：  sh apply-lucky-extra.sh /path/to/PonWRT-TYFZA1
-#         （不给参数时用当前目录）
+#         SKIP_NET_CHECK=1 sh apply-lucky-extra.sh .      # 不联网校验源地址
 set -eu
 
 ROOT=${1:-$(pwd)}
-cd "$ROOT"
 
+# ============ 1. 要加的东西，全写在这里 ============
+
+# feed 源：  名字|仓库地址        （跟默认分支最新，不锁 commit）
+FEEDS='lucky|https://github.com/gdy666/luci-app-lucky.git
+vantage|https://github.com/anothaDev/luci-theme-vantage.git'
+
+# 从上面这些 feed 里要装进固件的包（会 feeds install）
+FEED_PKGS='lucky luci-app-lucky luci-theme-vantage luci-app-vantage'
+
+# 官方 feed 里没有、要从别的仓库取源码的 LuCI 应用：  名字|仓库|在仓库里的目录
+EXT_APPS='luci-app-zerotier|https://github.com/immortalwrt/luci.git|applications/luci-app-zerotier'
+
+# 全部要编进固件的包（写进 tyfza1-compat.config，=y）
+PKGS='luci-app-lucky luci-theme-vantage luci-app-vantage openvpn-openssl zerotier mosquitto-client-ssl'
+
+# 只编译成 apk、不装进固件的包（写 =m）：lucky 核心太大，后期单独上传安装
+MOD_PKGS='lucky'
+
+# 本地包/翻译包：不在 feeds 里，靠 sed 写进 .config，编不过不报错
+SOFT_PKGS='luci-app-zerotier luci-i18n-zerotier-zh-cn luci-i18n-vantage-theme-zh-cn luci-i18n-vantage-zh-cn'
+
+# ============ 2. 内部变量 ============
+
+FEED_NAMES=$(echo "$FEEDS" | cut -d'|' -f1 | tr '\n' ' ' | sed 's/ *$//')
+
+say() {
+printf '\n== %s %s\n' "$1" "$2"
+}
+
+# 去掉文件里 tyfza1-extra BEGIN … END 整段，并去掉尾部多余空行
+strip_section() {
+awk '
+{ line[NR] = $0 }
+END {
+for (i = 1; i <= NR; i++) {
+if (line[i] ~ /tyfza1-extra BEGIN/) skip = 1
+if (!skip) out[++n] = line[i]
+if (line[i] ~ /tyfza1-extra END/) skip = 0
+}
+while (n > 0 && out[n] ~ /^[[:space:]]*$/) n--
+for (i = 1; i <= n; i++) print out[i]
+}' "$1"
+}
+
+# ============ 3. ① 检查 ============
+
+cd "$ROOT"
 for f in configs/feeds.conf port/configs/tyfza1-compat.config scripts/prepare_luci_feeds.sh; do
 [ -f "$f" ] || {
 echo "不是 PonWRT-TYFZA1 仓库根目录：$ROOT（缺少 $f）" >&2
 exit 1
 }
 done
+say '1/5' "仓库检查通过：$ROOT"
+BEFORE=$(cksum configs/feeds.conf port/configs/tyfza1-compat.config scripts/prepare_luci_feeds.sh)
+echo "  要加的源：$(echo $FEED_NAMES)"
+echo "  装进固件（=y）：$PKGS"
+echo "  只编不装（=m）：$MOD_PKGS   ← lucky 核心太大，后期单独上传"
 
-CHANGED=0
+# ============ 4. ② 先加源地址 ============
 
-# 1) 第三方 feed（不锁 commit，跟默认分支最新）
-if grep -q '^src-git lucky ' configs/feeds.conf; then
-sed -i 's#^src-git lucky .*#src-git lucky https://github.com/gdy666/luci-app-lucky.git#' configs/feeds.conf
-echo "configs/feeds.conf            : lucky 已改为跟随最新"
-CHANGED=1
+say '2/5' '添加 feed 源地址 → configs/feeds.conf'
+echo "$FEEDS" | while IFS='|' read -r name url; do
+[ -n "$name" ] || continue
+if grep -q "^src-git $name " configs/feeds.conf; then
+sed -i "s#^src-git $name .*#src-git $name $url#" configs/feeds.conf
+echo "  [更新] $name → $url"
 else
-cat >> configs/feeds.conf <<'EOF'
-src-git lucky https://github.com/gdy666/luci-app-lucky.git
-EOF
-echo "configs/feeds.conf            : 已追加 lucky（不锁版本）"
-CHANGED=1
+printf 'src-git %s %s\n' "$name" "$url" >> configs/feeds.conf
+echo "  [新增] $name → $url"
 fi
-if grep -q '^src-git vantage ' configs/feeds.conf; then
-sed -i 's#^src-git vantage .*#src-git vantage https://github.com/anothaDev/luci-theme-vantage.git#' configs/feeds.conf
-echo "configs/feeds.conf            : vantage 已改为跟随最新"
-CHANGED=1
-else
-cat >> configs/feeds.conf <<'EOF'
-src-git vantage https://github.com/anothaDev/luci-theme-vantage.git
-EOF
-echo "configs/feeds.conf            : 已追加 vantage（不锁版本）"
-CHANGED=1
-fi
-
-# 2) 包选择（=y，会被 build.sh 严格校验）
-if grep -q 'CONFIG_PACKAGE_luci-app-lucky=y' port/configs/tyfza1-compat.config; then
-echo "port/configs/tyfza1-compat.config : 已存在，跳过"
-else
-cat >> port/configs/tyfza1-compat.config <<'EOF'
-
-# --- tyfza1-extra BEGIN ---
-# Third-party feeds follow upstream HEAD (unpinned) in configs/feeds.conf.
-CONFIG_PACKAGE_lucky=y
-CONFIG_PACKAGE_luci-app-lucky=y
-CONFIG_PACKAGE_luci-theme-vantage=y
-CONFIG_PACKAGE_luci-app-vantage=y
-# OpenVPN / ZeroTier / Mosquitto client.
-CONFIG_PACKAGE_openvpn-openssl=y
-CONFIG_PACKAGE_zerotier=y
-CONFIG_PACKAGE_mosquitto-client-ssl=y
-# --- tyfza1-extra END ---
-EOF
-echo "port/configs/tyfza1-compat.config : 已追加 7 行包选择"
-CHANGED=1
-fi
-
-# 3) feeds/应用准备（追加到脚本末尾，在 make defconfig 之前执行）
-if grep -q 'tyfza1-extra BEGIN' scripts/prepare_luci_feeds.sh; then
-echo "scripts/prepare_luci_feeds.sh : 已存在，跳过"
-else
-cat >> scripts/prepare_luci_feeds.sh <<'EOF'
-
-#
-# --- tyfza1-extra BEGIN: lucky / vantage / luci-app-zerotier ---
-# Added by apply-lucky-extra.sh. The unit-test fixture copies only scripts/ and
-# configs/, so an existing port/configs marks a real checkout.
-if [ -f "$P/port/configs/tyfza1-compat.config" ]; then
-# Third-party feeds declared in configs/feeds.conf next to the official ones.
-./scripts/feeds update lucky vantage
-# luci-app-zerotier is absent from the pinned OpenWrt LuCI feed: take the app
-# from ImmortalWrt's LuCI tree (default branch HEAD) and build it from package/.
-ZT_APP=luci-app-zerotier
-ZT_DIR="$TREE/package/$ZT_APP"
-if [ ! -d "$ZT_DIR" ]; then
-ZT_SRC="$TREE/.zerotier-app-src"
-rm -rf "$ZT_SRC"
-git clone --depth=1 https://github.com/immortalwrt/luci.git "$ZT_SRC"
-cp -a "$ZT_SRC/applications/$ZT_APP" "$ZT_DIR"
-rm -rf "$ZT_SRC"
-fi
-# Upstream includes ../../luci.mk, which only resolves inside the LuCI feed.
-test -f "$ZT_DIR/Makefile" || { echo "missing package/$ZT_APP/Makefile" >&2; exit 1; }
-sed -i 's#^include \.\./\.\./luci\.mk#include $(TOPDIR)/feeds/luci/luci.mk#' "$ZT_DIR/Makefile"
-grep -qx 'include $(TOPDIR)/feeds/luci/luci.mk' "$ZT_DIR/Makefile" || {
-echo "package/$ZT_APP/Makefile does not include feeds/luci/luci.mk" >&2
-exit 1
-}
-# The install list derived from .config ran before these feeds existed.
-for pkg in lucky luci-app-lucky luci-theme-vantage luci-app-vantage; do
-./scripts/feeds install "$pkg"
 done
-# Local (package/) and translation packages are selected here instead of in
-# tyfza1-compat.config, which build.sh validates strictly after defconfig.
-for pkg in luci-app-zerotier luci-i18n-zerotier-zh-cn luci-i18n-vantage-theme-zh-cn luci-i18n-vantage-zh-cn; do
-sed -i "/^CONFIG_PACKAGE_$pkg=/d; /^# CONFIG_PACKAGE_$pkg is not set\$/d" .config
-printf 'CONFIG_PACKAGE_%s=y\n' "$pkg" >> .config
+
+# 顺手把遗留的 ^<commit> 固定版本去掉（只动我们自己加的 feed，官方 feed 的 pin 保持原样）
+for name in $FEED_NAMES; do
+if grep -Eq "^src-git $name [^ ]+\^[0-9a-fA-F]{6,}" configs/feeds.conf; then
+sed -i -E "s#^(src-git $name [^ ]+)\^[0-9a-fA-F]{6,}.*#\1#" configs/feeds.conf
+echo "  [清理] $name 的 ^commit 固定版本已去掉，改为跟随最新"
+fi
+done
+
+# 源地址能不能拉到（只警告，不阻断）
+if [ "${SKIP_NET_CHECK:-0}" != 1 ]; then
+echo '  校验源地址（git ls-remote，每个最多 20 秒）：'
+echo "$FEEDS" | while IFS='|' read -r name url; do
+[ -n "$name" ] || continue
+if timeout 20 git ls-remote "$url" HEAD >/dev/null 2>&1; then
+echo "    $name 可访问 OK"
+else
+echo "    $name 拉不到（地址错/仓库改名/当前没网）——先确认这个源再编译" >&2
+fi
 done
 fi
-# --- tyfza1-extra END ---
-EOF
-echo "scripts/prepare_luci_feeds.sh : 已追加 feeds/应用准备逻辑（zerotier 取最新）"
-CHANGED=1
-fi
 
-if [ "$CHANGED" = 1 ]; then
-echo ""
-echo "完成。以后上游更新：git pull 之后重新执行本脚本即可。"
+# ============ 5. ③ 再加包选择 ============
+
+say '3/5' '添加包选择 → port/configs/tyfza1-compat.config'
+TMP=$(mktemp)
+strip_section port/configs/tyfza1-compat.config > "$TMP"
+{
+printf '\n'
+printf '# --- tyfza1-extra BEGIN ---\n'
+printf '# 由 apply-lucky-extra.sh 生成；改包列表请改脚本里的 PKGS / MOD_PKGS 后重跑本脚本。\n'
+printf '# 上面的 feed 都不锁 commit，跟随各自默认分支最新。\n'
+for p in $PKGS; do
+printf 'CONFIG_PACKAGE_%s=y\n' "$p"
+done
+printf '# lucky 核心太大：只编译成 apk（=m），不装进固件，后期单独上传安装。\n'
+printf '# 界面包 luci-app-lucky 已装进固件，它自带的 +lucky 依赖由 prepare 脚本去掉。\n'
+for p in $MOD_PKGS; do
+printf 'CONFIG_PACKAGE_%s=m\n' "$p"
+done
+printf '# --- tyfza1-extra END ---\n'
+} >> "$TMP"
+mv "$TMP" port/configs/tyfza1-compat.config
+echo "  已写入 $(echo $PKGS | wc -w) 行 =y，$(echo $MOD_PKGS | wc -w) 行 =m（只编不装）"
+
+# ============ 6. ④ 加 feeds 安装逻辑 ============
+
+say '4/5' '添加 feeds 安装逻辑 → scripts/prepare_luci_feeds.sh'
+TMP=$(mktemp)
+strip_section scripts/prepare_luci_feeds.sh > "$TMP"
+{
+printf '\n'
+printf '# --- tyfza1-extra BEGIN: lucky / vantage / luci-app-zerotier ---\n'
+printf '# 由 apply-lucky-extra.sh 生成，每次运行整段重写，别手改这里。\n'
+printf '# 单测 fixture 只拷了 scripts/ 和 configs/，有 port/configs 才算真仓库。\n'
+printf 'if [ -f "$P/port/configs/tyfza1-compat.config" ]; then\n'
+printf '# ① 先更新第三方 feed（源地址已在 configs/feeds.conf 里）\n'
+printf './scripts/feeds update %s\n' "$FEED_NAMES"
+printf '# ② 界面进固件、核心后期单独装：去掉 luci-app-lucky 的 LUCI_DEPENDS 里的 +lucky，\n'
+printf '#    否则 defconfig 会顺着依赖把 lucky 核心也塞进固件，固件体积就大了。\n'
+cat <<'LUCKY_DEPS'
+LUCKY_APP_MK="$TREE/feeds/lucky/luci-app-lucky/Makefile"
+if [ -f "$LUCKY_APP_MK" ]; then
+sed -i -E '/LUCI_DEPENDS/ s/\+lucky[[:space:]]*//' "$LUCKY_APP_MK"
+if grep -q '^LUCI_DEPENDS:=.*+lucky' "$LUCKY_APP_MK"; then
+echo "warning: luci-app-lucky 的 +lucky 依赖没去掉，lucky 核心会被拉进固件" >&2
+fi
+else
+echo "warning: 找不到 $LUCKY_APP_MK，lucky 核心可能仍会被拉进固件" >&2
+fi
+LUCKY_DEPS
+printf '# ③ 官方 LuCI feed 里没有的应用：取别的仓库最新源码放到 package/\n'
+echo "$EXT_APPS" | while IFS='|' read -r app repo path; do
+[ -n "$app" ] || continue
+printf 'APP="%s"\n' "$app"
+printf 'SRC="$TREE/.$APP-src"\n'
+printf 'if [ ! -d "$TREE/package/$APP" ]; then\n'
+printf 'rm -rf "$SRC"\n'
+printf 'git clone --depth=1 %s "$SRC"\n' "$repo"
+printf 'cp -a "$SRC/%s" "$TREE/package/$APP"\n' "$path"
+printf 'rm -rf "$SRC"\n'
+printf 'fi\n'
+printf 'test -f "$TREE/package/$APP/Makefile" || { echo "missing package/$APP/Makefile" >&2; exit 1; }\n'
+printf 'sed -i "s#^include \\.\\./\\.\\./luci\\.mk#include $(TOPDIR)/feeds/luci/luci.mk#" "$TREE/package/$APP/Makefile"\n'
+printf 'grep -q "feeds/luci/luci.mk" "$TREE/package/$APP/Makefile" || echo "warning: $APP 的 Makefile 没有 include feeds/luci/luci.mk" >&2\n'
+done
+printf '# ④ 再装包（.config 里那套 install 列表在这些 feed 出现前就算过了）\n'
+printf './scripts/feeds install %s\n' "$FEED_PKGS"
+printf '# ⑤ 本地包/翻译包直接写进 .config（去重，避免 is not set 冲突）\n'
+printf 'for pkg in %s; do\n' "$SOFT_PKGS"
+printf 'sed -i "/^CONFIG_PACKAGE_$pkg=/d" .config\n'
+printf 'sed -i "/^# CONFIG_PACKAGE_$pkg is not set$/d" .config\n'
+printf 'echo "CONFIG_PACKAGE_$pkg=y" >> .config\n'
+printf 'done\n'
+printf 'fi\n'
+printf '# --- tyfza1-extra END ---\n'
+} >> "$TMP"
+mv "$TMP" scripts/prepare_luci_feeds.sh
+echo "  已追加 feeds update → 取外部 app → feeds install → 写入 .config"
+
+# ============ 7. ⑤ 汇总 ============
+
+say '5/5' '汇总'
+AFTER=$(cksum configs/feeds.conf port/configs/tyfza1-compat.config scripts/prepare_luci_feeds.sh)
+if [ "$BEFORE" = "$AFTER" ]; then
+echo "  三个文件内容与运行前一致（补丁已经全部就位，无需改动）"
+else
+echo "  已更新：configs/feeds.conf、port/configs/tyfza1-compat.config、scripts/prepare_luci_feeds.sh"
+fi
+echo ''
+echo "版本策略：以下全部跟随各自默认分支最新，不锁 commit"
+echo "  lucky           https://github.com/gdy666/luci-app-lucky.git"
+echo "  Vantage 主题/应用 https://github.com/anothaDev/luci-theme-vantage.git"
+echo "  luci-app-zerotier https://github.com/immortalwrt/luci.git"
+echo ''
 echo "注意：不锁版本，同一份配置不同时间可能编出不同固件。"
-else
-echo ""
-echo "无需操作：补丁已经全部就位。"
-fi
+echo "上游更新后：git pull，再执行本脚本即可。"
