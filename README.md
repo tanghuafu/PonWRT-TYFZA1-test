@@ -32,6 +32,40 @@
 **`=m` 的包 `make world` 不会编**，所以工作流里单独加了一步
 `make package/feeds/lucky/lucky/compile`，产出的 `lucky-*.apk` 收集到 `artifacts/extras/` 并挂到 Release。
 
+### 关键坑：在这个项目里 `=m` 不等于"不进固件"
+
+上游有 `scripts/embed_kmods.sh`，它做的事是：
+
+```sh
+# 从 port/configs/tyfza1-compat.config 里抓所有 =m 的包名
+packages=$(awk ... "$config" "$tree/.config")
+# 用 apk fetch --recursive 把它们下载到固件的离线仓库
+"$apk" ... fetch --recursive -o "$root/usr/share/tyfza1/kmods" "$@"
+```
+
+也就是说，**只要在 `tyfza1-compat.config` 里写 `CONFIG_PACKAGE_lucky=m`，lucky 核心的 apk
+（13.66MB）就会被预置到固件的 `/usr/share/tyfza1/kmods/` 里**，还会进 `packages.adb` 索引。
+
+实测证据（`v0.9.5-beta-lucky-r8`，`sysupgrade.bin` 43.7MB，解开看 rootfs）：
+
+```
+13.66 MB  /usr/share/tyfza1/kmods/lucky-3.5.0-r1.apk   ← 核心在这儿躺着
+/usr/bin/lucky                                         ← 不存在，确实没"安装"
+/lib/apk/packages/lucky.list                           ← 不存在
+```
+
+所以核心既没装进系统、又实打实占了 13.7MB 体积，`sysupgrade.bin` 一点没瘦。
+
+**正确做法**：lucky 的 `=m` 只写 `.config`，**绝不写 `tyfza1-compat.config`**。
+补丁脚本已经改成这样：
+
+- `tyfza1-compat.config`：只剩 `luci-app-lucky=y` 等，**不出现 `CONFIG_PACKAGE_lucky=`**
+- `prepare_luci_feeds.sh` 追加段第 ⑥ 步：`sed` 清掉旧的 lucky 行，再往 `.config` 追加 `CONFIG_PACKAGE_lucky=m`
+
+这样 `embed_kmods.sh` 抓不到 lucky，核心只留在 `bin/` 里由工作流收成 Release 附件。
+工作流新增了一道核对：打包后若固件里再次出现 `/usr/share/tyfza1/kmods/lucky-*.apk`，
+直接 `::error::` 退出；`sysupgrade.bin` ≥ 38MB 也会告警。
+
 ### 界面装了却没菜单？因为上游菜单自带 uci 门控
 
 `luci-app-lucky` 的菜单注册文件 `root/usr/share/luci/menu.d/luci-app-lucky.json` 里写着：
@@ -67,6 +101,39 @@ apk add --allow-untrusted /tmp/lucky-*.apk
 ```
 
 装完刷新 LuCI 即可用；以后升级只换 apk，不用重编固件。
+
+## 第二次编译能快多少
+
+已开 **ccache**（`CONFIG_CCACHE=y` + Actions 缓存 `~/.ccache`），场景如下：
+
+| 情况 | 大致耗时 | 说明 |
+|---|---|---|
+| 第一次（缓存空） | 80 分钟 | 还要额外花时间填缓存 |
+| 第二次（同一基线，只改配置/包列表） | **30–40 分钟** | 大部分目标文件直接命中 |
+| 第二次（上游 main 有更新） | 45–60 分钟 | 变化的那部分要重编，其余命中 |
+
+**省不掉的部分**：工具链（host + aarch64-gcc，15–20 分钟）、rootfs 打包、PE/OMCI 链接（8–12 分钟）。
+这就是 OpenWrt 云编译的物理下限，任何缓存都绕不过——镜像要整个重新打包。
+
+想要更狠，把 workflow 里「恢复工具链（可选）」那 5 行注释打开，连 `staging_dir` 一起缓存：
+
+```yaml
+# - name: 恢复工具链（可选）
+#   uses: actions/cache@v4
+#   with:
+#     path: sources/openwrt/staging_dir
+```
+
+能再省 15 分钟，但 runner 镜像（Ubuntu 24.04 补丁版本）更新后这个缓存可能失效，症状是莫名其妙的
+链接错误。**只在连着几天反复编译时开，平时关着。**
+
+几个实际限制：
+
+- GitHub 的 Actions 缓存**单仓库总量 10GB**，超了会按最近使用时间淘汰旧缓存。ccache 限制 3GB（`CCACHE_MAXSIZE`），够用。
+- 缓存在**分支间不完全共享**，从主仓库默认分支（main）dispatch 命中率最高。
+- 缓存 7 天没被访问会自动清掉（GitHub 规则）。
+- `dl` 下载缓存改成了前缀兜底（`restore-keys: openwrt-dl-Linux-`），上游换基线时也能复用大部分已下载的源码包。
+- 编译完的日志里会有 `ccache -s` 统计，看 `cache hit (direct)` 比例：第二次通常在 80% 以上。
 
 ## 触发：先验证补丁，再决定编不编
 

@@ -117,20 +117,20 @@ printf '\n'
 printf '# --- tyfza1-extra BEGIN ---\n'
 printf '# 由 apply-lucky-extra.sh 生成；改包列表请改脚本里的 PKGS / MOD_PKGS 后重跑本脚本。\n'
 printf '# 上面的 feed 都不锁 commit，跟随各自默认分支最新。\n'
-printf '# 编译加速：开 ccache，配合 Actions 缓存，第二次编译能省一大半时间。\n'
-printf '# 只是给编译器套一层缓存，不改任何代码/产物体积，固化结果完全一致。\n'
+printf '# 编译加速：开 ccache，配合 Actions 缓存，第二次编译省一大半时间。\n'
+printf '# 只是给编译器套一层缓存，不改代码也不改产物体积。\n'
 printf 'CONFIG_CCACHE=y\n'
 for p in $PKGS; do
 printf 'CONFIG_PACKAGE_%s=y\n' "$p"
 done
-printf '# lucky 核心太大：只编译成 apk（=m），不装进固件，后期单独上传。\n'
-for p in $MOD_PKGS; do
-printf 'CONFIG_PACKAGE_%s=m\n' "$p"
-done
+printf '# 注意：lucky 核心的 =m 绝对不能写在这个文件里！\n'
+printf '# 上游 scripts/embed_kmods.sh 会把这个文件里所有 =m 的包用 apk fetch 预置进\n'
+printf '# /usr/share/tyfza1/kmods/，等于又把 13.7MB 核心塞回固件，体积白改。\n'
+printf '# lucky=m 只写进 .config（见 prepare_luci_feeds.sh 那一段）。\n'
 printf '# --- tyfza1-extra END ---\n'
 } >> "$TMP"
 mv "$TMP" port/configs/tyfza1-compat.config
-echo "  已写入 $(echo $PKGS | wc -w) 行 =y，$(echo $MOD_PKGS | wc -w) 行 =m（只编不装）"
+echo "  已写入 $(echo $PKGS | wc -w) 行 =y；lucky 的 =m 交给 prepare 脚本写 .config（写这里会被预置进固件）"
 
 # ============ 6. ④ 加 feeds 安装逻辑 ============
 
@@ -208,6 +208,13 @@ printf 'for pkg in %s; do\n' "$SOFT_PKGS"
 printf 'sed -i "/^CONFIG_PACKAGE_$pkg=/d" .config\n'
 printf 'sed -i "/^# CONFIG_PACKAGE_$pkg is not set$/d" .config\n'
 printf 'echo "CONFIG_PACKAGE_$pkg=y" >> .config\n'
+printf 'done\n'
+printf '# ⑥ lucky 核心只编不装：=m 只写 .config，绝不写 compat.config\n'
+printf '# （embed_kmods.sh 会把 compat.config 里所有 =m 的 apk 预置进固件，体积就白省了）\n'
+printf 'for pkg in %s; do\n' "$MOD_PKGS"
+printf 'sed -i "/^CONFIG_PACKAGE_$pkg=/d" .config\n'
+printf 'sed -i "/^# CONFIG_PACKAGE_$pkg is not set$/d" .config\n'
+printf 'echo "CONFIG_PACKAGE_$pkg=m" >> .config\n'
 printf 'done\n'
 printf 'fi\n'
 printf '# --- tyfza1-extra END ---\n'
