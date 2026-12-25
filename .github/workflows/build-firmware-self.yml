@@ -63,10 +63,22 @@ jobs:
           git config user.name  "lucky-build-bot"
           git config user.email "lucky-build-bot@users.noreply.github.com"
           cp apply-lucky-extra.sh "$RUNNER_TEMP/apply-lucky-extra.sh"
+          # 预置文件（Lucky 的 /etc/config/lucky + openvpn-8894 那套）先收好：
+          # 后面 reset --hard 会把本仓库的文件全换成上游树，不收就丢。
+          rm -rf "$RUNNER_TEMP/keep-bf"; mkdir -p "$RUNNER_TEMP/keep-bf"
+          if [ -d port/overlay/target/linux/rtl9617c/base-files ]; then
+            cp -a port/overlay/target/linux/rtl9617c/base-files/. "$RUNNER_TEMP/keep-bf/"
+            echo "预置文件已备份：$(find "$RUNNER_TEMP/keep-bf" -type f | wc -l) 个"
+          else
+            echo "::warning::仓库里没有 port/overlay/target/linux/rtl9617c/base-files/：Lucky 页面可能报错，openvpn-8894 也不会进固件"
+          fi
           git remote add upstream https://github.com/LeoooChen/PonWRT-TYFZA1.git
           git fetch upstream main
           git checkout -B ci-build
           git reset --hard FETCH_HEAD
+          # 合并回上游树（cp -a 只补自己的文件，上游原有的 base-files 不动）
+          mkdir -p port/overlay/target/linux/rtl9617c/base-files
+          cp -a "$RUNNER_TEMP/keep-bf/." port/overlay/target/linux/rtl9617c/base-files/
           sh "$RUNNER_TEMP/apply-lucky-extra.sh" .
           VERSION="$(cat VERSION 2>/dev/null || echo 0.0.0)"
           TAG="v${VERSION}-lucky-r${GITHUB_RUN_NUMBER}"
@@ -107,6 +119,16 @@ jobs:
             || bad "prepare_luci_feeds.sh 里没有剥离 +lucky 依赖的逻辑"
           grep -q 'LUCKY_MENU' scripts/prepare_luci_feeds.sh \
             || bad "prepare_luci_feeds.sh 里没有去掉菜单 depends.uci 的逻辑（核心没装时 LuCI 会隐藏 Lucky 菜单）"
+
+          # 预置文件：Lucky 页面能正常打开、openvpn-8894 能进固件
+          BF=port/overlay/target/linux/rtl9617c/base-files
+          for f in etc/config/lucky etc/init.d/openvpn-8894 \
+                   etc/openvpn/openvpn-8894.conf etc/uci-defaults/97-openvpn-8894-enable; do
+            [ -f "$BF/$f" ] || bad "预置文件缺失：$BF/$f"
+          done
+          grep -q '^config lucky' "$BF/etc/config/lucky" 2>/dev/null \
+            || bad "base-files/etc/config/lucky 里没有 config lucky 段（Lucky 页面会报错）"
+          echo "预置文件：$(find "$BF" -type f 2>/dev/null | wc -l) 个"
           sh -n scripts/prepare_luci_feeds.sh || bad "prepare_luci_feeds.sh 语法错误"
           sh -n "$RUNNER_TEMP/apply-lucky-extra.sh" || bad "apply-lucky-extra.sh 语法错误"
 
@@ -227,10 +249,22 @@ jobs:
           git config user.name  "lucky-build-bot"
           git config user.email "lucky-build-bot@users.noreply.github.com"
           cp apply-lucky-extra.sh "$RUNNER_TEMP/apply-lucky-extra.sh"
+          # 预置文件（Lucky 的 /etc/config/lucky + openvpn-8894 那套）先收好：
+          # 后面 reset --hard 会把本仓库的文件全换成上游树，不收就丢。
+          rm -rf "$RUNNER_TEMP/keep-bf"; mkdir -p "$RUNNER_TEMP/keep-bf"
+          if [ -d port/overlay/target/linux/rtl9617c/base-files ]; then
+            cp -a port/overlay/target/linux/rtl9617c/base-files/. "$RUNNER_TEMP/keep-bf/"
+            echo "预置文件已备份：$(find "$RUNNER_TEMP/keep-bf" -type f | wc -l) 个"
+          else
+            echo "::warning::仓库里没有 port/overlay/target/linux/rtl9617c/base-files/：Lucky 页面可能报错，openvpn-8894 也不会进固件"
+          fi
           git remote add upstream https://github.com/LeoooChen/PonWRT-TYFZA1.git
           git fetch upstream main
           git checkout -B ci-build
           git reset --hard FETCH_HEAD
+          # 合并回上游树（cp -a 只补自己的文件，上游原有的 base-files 不动）
+          mkdir -p port/overlay/target/linux/rtl9617c/base-files
+          cp -a "$RUNNER_TEMP/keep-bf/." port/overlay/target/linux/rtl9617c/base-files/
           sh "$RUNNER_TEMP/apply-lucky-extra.sh" .
           VERSION="$(cat VERSION 2>/dev/null || echo 0.0.0)"
           TAG="v${VERSION}-lucky-r${GITHUB_RUN_NUMBER}"
@@ -364,6 +398,25 @@ jobs:
           if [ "$MB" -ge 38 ]; then
             echo "::warning::固件 ${MB}MB 偏大（预期 30-34MB），先确认 lucky 核心没被预置进 /usr/share/tyfza1/kmods/"
           fi
+
+      - name: 核对预置文件已进固件（Lucky 页面配置 / openvpn-8894）
+        run: |
+          set -u
+          R=$(ls -d sources/openwrt/build_dir/target-*/root-* 2>/dev/null | head -1)
+          if [ -z "${R:-}" ]; then
+            echo "::warning::找不到 root 目录，跳过预置文件核对"
+            exit 0
+          fi
+          ok=1
+          for f in etc/config/lucky etc/init.d/openvpn-8894 etc/openvpn/openvpn-8894.conf \
+                   etc/uci-defaults/96-lucky-dir etc/uci-defaults/97-openvpn-8894-enable; do
+            if [ -e "$R/$f" ]; then echo "OK   /$f"; else echo "::error::固件里缺少 /$f"; ok=0; fi
+          done
+          if [ -e "$R/usr/bin/lucky" ]; then
+            echo "::error::固件里居然有 /usr/bin/lucky：核心又被打进固件了，体积会回到 45MB"
+            ok=0
+          fi
+          [ "$ok" = 1 ] || exit 1
 
       - name: 收集 lucky 核心安装包（=m，不进固件）
         run: |
