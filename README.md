@@ -217,3 +217,73 @@ Actions → **Build firmware (self-contained)** → Run workflow，`mode` 下拉
 ## 硬件参考
 
 512MB 内存 / 4×Cortex-A55@1.2GHz / UBI ≈251MB。
+
+## v11：页面里上传核心直接可用（补上核心包里的脚本骨架）
+
+v10 让 Lucky 页面能打开了，但上传核心后最后一步会报"找不到文件"。原因是核心包里除了 13.7MB 的
+`/usr/bin/lucky`，还有 4 个界面侧会直接调用的小文件：
+
+| 文件 | 谁在用 | 缺了会怎样 |
+| --- | --- | --- |
+| `/etc/init.d/lucky` | 页面 install 完的最后一步启动、procd 服务 | 报"找不到文件"，核心装上了但起不来 |
+| `/usr/libexec/lucky-call` | 页面改端口 / 安全入口 / 重置密码、查架构 | 按钮点了报错 |
+| `/usr/libexec/lucky-watchdog` | 页面里的看门狗（cron 守护） | 启用失败 |
+| `/usr/share/lucky/arch` | 页面判断该下载哪个架构的核心 | 更新核心时挑错包 |
+
+这 4 个加起来约 17KB，跟 13.7MB 二进制无关，所以直接预置进固件：
+
+- 三个 shell 脚本从 `$TREE/feeds/lucky/lucky/files/` 原样复制（跟随上游最新，不复制二进制）
+- `arch` 写死 `arm64`
+- 首次开机由 `/etc/uci-defaults/98-lucky-init` 补 `chmod 0755` + `/etc/init.d/lucky enable`
+  （base-files 不走 apk 的 postinst，不会自动生成 rc.d 软链）
+
+于是流程变成：刷机 → LuCI → 服务 → Lucky → 页面正常打开、显示"核心未安装" →
+上传 `lucky-3.5.0-r1.apk`，或者直接在页面点更新到最新的 3.8.x → 装完自动启动、重启也自启。
+不用先手动装一遍 apk。
+
+## v10：Lucky 页面能打开了（预置 `/etc/config/lucky`）
+
+界面渲染前会执行 `form.Map('lucky')`，直接读 UCI 的 `lucky` 配置文件；而这个文件属于核心包
+（`lucky/Makefile` 的 `conffiles`）。核心不进固件 → 文件不存在 → 前端渲染直接抛错。
+
+固件里预置了一份官方默认内容（与核心包 `files/luckyuci` 逐字一致），装核心时作为 conffile
+不会冲突：
+
+```
+config lucky
+	option enabled '1'
+	option logger '1'
+	option watchdog '0'
+	option configdir '/etc/config/lucky.daji'
+```
+
+## v10：openvpn-8894 打进固件
+
+放 `port/overlay/target/linux/rtl9617c/base-files/`，走上游自己的 target base-files 机制：
+`sync-overlay.sh` 把这个目录 rsync 进 `sources/openwrt/target/linux/rtl9617c/`，编译时并进 rootfs。
+
+| 固件内路径 | 作用 |
+| --- | --- |
+| `/etc/init.d/openvpn-8894` | 服务脚本，`START=90` 开机自启 |
+| `/etc/openvpn/openvpn-8894.conf` | 端口 8894 服务端配置（占位模板） |
+| `/etc/uci-defaults/97-openvpn-8894-enable` | 首次开机建 rc.d 软链并拉起，顺手 `chmod 0755` |
+
+证书不进固件，conf 指向 `/etc/openvpn/certs/{ca.crt,server.crt,server.key,dh.pem}`，
+刷完机传上去再 `/etc/init.d/openvpn-8894 restart`。
+
+## 目录结构（上传到仓库根）
+
+```
+仓库根/
+├─ apply-lucky-extra.sh
+├─ .github/workflows/build-firmware-self.yml
+└─ port/overlay/target/linux/rtl9617c/base-files/etc/
+   ├─ config/lucky
+   ├─ init.d/openvpn-8894
+   ├─ openvpn/openvpn-8894.conf
+   └─ uci-defaults/{96-lucky-dir,97-openvpn-8894-enable}
+```
+
+工作流在 `git reset --hard` 前会把 `port/overlay/target/linux/rtl9617c/base-files` 备份到
+`$RUNNER_TEMP`，reset 后再合并回去——所以这些文件既能提交进你自己的仓库，也不会被上游整树覆盖冲掉。
+
