@@ -28,7 +28,7 @@ EXT_APPS='luci-app-zerotier|https://github.com/immortalwrt/luci.git|applications
 # 全部要编进固件的包（写进 tyfza1-compat.config，=y）
 PKGS='luci-app-lucky luci-theme-vantage luci-app-vantage openvpn-openssl zerotier mosquitto-client-ssl'
 
-# 只编译成 apk、不装进固件的包（写 =m）：lucky 核心太大，后期单独上传安装
+# 只编译成 apk、不装进固件的包（写 =m）：lucky 核心太大，单独上传
 MOD_PKGS='lucky'
 
 # 本地包/翻译包：不在 feeds 里，靠 sed 写进 .config，编不过不报错
@@ -120,8 +120,7 @@ printf '# 上面的 feed 都不锁 commit，跟随各自默认分支最新。\n'
 for p in $PKGS; do
 printf 'CONFIG_PACKAGE_%s=y\n' "$p"
 done
-printf '# lucky 核心太大：只编译成 apk（=m），不装进固件，后期单独上传安装。\n'
-printf '# 界面包 luci-app-lucky 已装进固件，它自带的 +lucky 依赖由 prepare 脚本去掉。\n'
+printf '# lucky 核心太大：只编译成 apk（=m），不装进固件，后期单独上传。\n'
 for p in $MOD_PKGS; do
 printf 'CONFIG_PACKAGE_%s=m\n' "$p"
 done
@@ -143,8 +142,8 @@ printf '# 单测 fixture 只拷了 scripts/ 和 configs/，有 port/configs 才�
 printf 'if [ -f "$P/port/configs/tyfza1-compat.config" ]; then\n'
 printf '# ① 先更新第三方 feed（源地址已在 configs/feeds.conf 里）\n'
 printf './scripts/feeds update %s\n' "$FEED_NAMES"
-printf '# ② 界面进固件、核心后期单独装：去掉 luci-app-lucky 的 LUCI_DEPENDS 里的 +lucky，\n'
-printf '#    否则 defconfig 会顺着依赖把 lucky 核心也塞进固件，固件体积就大了。\n'
+printf '# lucky 界面进固件、核心后期单独装：去掉 luci-app-lucky 的 LUCI_DEPENDS 里的 +lucky，\n'
+printf '# 否则 defconfig 会顺着依赖把核心也塞进固件，固件体积就大了。\n'
 cat <<'LUCKY_DEPS'
 LUCKY_APP_MK="$TREE/feeds/lucky/luci-app-lucky/Makefile"
 if [ -f "$LUCKY_APP_MK" ]; then
@@ -156,7 +155,7 @@ else
 echo "warning: 找不到 $LUCKY_APP_MK，lucky 核心可能仍会被拉进固件" >&2
 fi
 LUCKY_DEPS
-printf '# ③ 官方 LuCI feed 里没有的应用：取别的仓库最新源码放到 package/\n'
+printf '# ② 官方 LuCI feed 里没有的应用：取别的仓库最新源码放到 package/\n'
 echo "$EXT_APPS" | while IFS='|' read -r app repo path; do
 [ -n "$app" ] || continue
 printf 'APP="%s"\n' "$app"
@@ -171,9 +170,9 @@ printf 'test -f "$TREE/package/$APP/Makefile" || { echo "missing package/$APP/Ma
 printf 'sed -i "s#^include \\.\\./\\.\\./luci\\.mk#include $(TOPDIR)/feeds/luci/luci.mk#" "$TREE/package/$APP/Makefile"\n'
 printf 'grep -q "feeds/luci/luci.mk" "$TREE/package/$APP/Makefile" || echo "warning: $APP 的 Makefile 没有 include feeds/luci/luci.mk" >&2\n'
 done
-printf '# ④ 再装包（.config 里那套 install 列表在这些 feed 出现前就算过了）\n'
+printf '# ③ 再装包（.config 里那套 install 列表在这些 feed 出现前就算过了）\n'
 printf './scripts/feeds install %s\n' "$FEED_PKGS"
-printf '# ⑤ 本地包/翻译包直接写进 .config（去重，避免 is not set 冲突）\n'
+printf '# ④ 本地包/翻译包直接写进 .config（去重，避免 is not set 冲突）\n'
 printf 'for pkg in %s; do\n' "$SOFT_PKGS"
 printf 'sed -i "/^CONFIG_PACKAGE_$pkg=/d" .config\n'
 printf 'sed -i "/^# CONFIG_PACKAGE_$pkg is not set$/d" .config\n'
