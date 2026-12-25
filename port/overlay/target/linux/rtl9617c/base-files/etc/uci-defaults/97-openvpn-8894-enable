@@ -1,0 +1,8 @@
+#!/bin/sh
+# 首次开机：给 openvpn-8894 建 rc.d 软链并拉起服务
+# base-files 里的文件不经过 opkg postinst，不会自动生成 /etc/rc.d/S90openvpn-8894，
+# 所以这里显式 enable；顺便补一次可执行位（GitHub 网页上传会丢 mode）。
+chmod 0755 /etc/init.d/openvpn-8894 2>/dev/null
+/etc/init.d/openvpn-8894 enable
+/etc/init.d/openvpn-8894 restart
+exit 0

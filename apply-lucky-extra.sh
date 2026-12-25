@@ -67,6 +67,8 @@ exit 1
 }
 done
 say '1/5' "仓库检查通过：$ROOT"
+[ -d port/overlay/target/linux/rtl9617c/base-files ] \
+|| echo '  提示：没有 port/overlay/target/linux/rtl9617c/base-files/，Lucky 页面会报错、openvpn-8894 不会进固件' >&2
 BEFORE=$(cksum configs/feeds.conf port/configs/tyfza1-compat.config scripts/prepare_luci_feeds.sh)
 echo "  要加的源：$(echo $FEED_NAMES)"
 echo "  装进固件（=y）：$PKGS"

@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+
+START=90
+STOP=10
+
+NAME="openvpn-8894"
+PROG="/usr/sbin/openvpn"
+CONF="/etc/openvpn/openvpn-8894.conf"
+
+start() {
+	[ ! -f "$CONF" ] && {
+		echo "config $CONF not found"
+		return 1
+	}
+	$PROG --daemon "$NAME" --config "$CONF"
+}
+
+stop() {
+	killall "$NAME"
+}
+
+restart() {
+	stop
+	start
+}
