@@ -119,6 +119,8 @@ jobs:
             || bad "prepare_luci_feeds.sh 里没有剥离 +lucky 依赖的逻辑"
           grep -q 'LUCKY_MENU' scripts/prepare_luci_feeds.sh \
             || bad "prepare_luci_feeds.sh 里没有去掉菜单 depends.uci 的逻辑（核心没装时 LuCI 会隐藏 Lucky 菜单）"
+          grep -q 'LUCKY_FILES' scripts/prepare_luci_feeds.sh \
+            || bad "prepare_luci_feeds.sh 里没有预置核心脚本骨架（/etc/init.d/lucky、lucky-call、lucky-watchdog、arch）的逻辑；缺 /etc/init.d/lucky 时页面里上传核心最后一步会报找不到文件"
 
           # 预置文件：Lucky 页面能正常打开、openvpn-8894 能进固件
           BF=port/overlay/target/linux/rtl9617c/base-files
@@ -408,7 +410,9 @@ jobs:
             exit 0
           fi
           ok=1
-          for f in etc/config/lucky etc/init.d/openvpn-8894 etc/openvpn/openvpn-8894.conf \
+          for f in etc/config/lucky etc/init.d/lucky usr/libexec/lucky-call \
+                   usr/libexec/lucky-watchdog usr/share/lucky/arch etc/uci-defaults/98-lucky-init \
+                   etc/init.d/openvpn-8894 etc/openvpn/openvpn-8894.conf \
                    etc/uci-defaults/96-lucky-dir etc/uci-defaults/97-openvpn-8894-enable; do
             if [ -e "$R/$f" ]; then echo "OK   /$f"; else echo "::error::固件里缺少 /$f"; ok=0; fi
           done
